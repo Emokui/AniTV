@@ -23,7 +23,7 @@ final class PlayerDrawer {
         LinearLayout panel=new LinearLayout(activity);panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(Ui.dp(activity,18),Ui.dp(activity,24),Ui.dp(activity,18),Ui.dp(activity,12));
         TextView heading=Ui.text(activity,title,22,Ui.TEXT);Ui.bold(heading);panel.addView(heading);
-        TextView description=Ui.text(activity,subtitle,11,Ui.MUTED);
+        TextView description=Ui.text(activity,subtitle,11,Ui.MUTED);description.setTag("drawer-description");
         LinearLayout.LayoutParams dp=new LinearLayout.LayoutParams(-1,-2);dp.topMargin=Ui.dp(activity,7);panel.addView(description,dp);
         TextView summary=Ui.text(activity,current==null?"":current,12,Ui.ACCENT);summary.setMaxLines(2);summary.setEllipsize(TextUtils.TruncateAt.END);
         summary.setTag("drawer-current-summary");

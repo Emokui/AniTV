@@ -17,6 +17,11 @@ final class Library {
     private static final Object LOCK = new Object();
     final SharedPreferences prefs;
     Library(Context context) { prefs = context.getSharedPreferences("native-library", Context.MODE_PRIVATE);
+        synchronized (LOCK) {
+            if (prefs.contains("favorites") && !prefs.contains("favorites-owner")) {
+                prefs.edit().putString("favorites-owner", endpointKey(endpoint())).apply();
+            }
+        }
         if(prefs.contains("valid-only"))prefs.edit().remove("valid-only").apply();
     }
     String endpoint() {
@@ -30,10 +35,19 @@ final class Library {
     boolean safeMode(){return prefs.getBoolean(ContentVisibility.PREFERENCE,true);}
     boolean showR18(){return !safeMode();}
     List<Show> visible(List<Show> shows){return ContentVisibility.filter(shows,showR18());}
-    private List<Show> readFavorites(java.util.BitSet polluted) {
+    private String favoriteKey(String endpoint) {
+        String address = endpointKey(endpoint);
+        String owner = prefs.getString("favorites-owner", null);
+        if (owner == null) {
+            owner = endpointKey(endpoint());
+            prefs.edit().putString("favorites-owner", owner).apply();
+        }
+        return owner.equals(address) ? "favorites" : "favorites:" + address;
+    }
+    private List<Show> readFavorites(String key, java.util.BitSet polluted) {
         List<Show> result = new ArrayList<>();
         try {
-            JSONArray a = new JSONArray(prefs.getString("favorites", "[]"));
+            JSONArray a = new JSONArray(prefs.getString(key, "[]"));
             for (int i = 0; i < a.length(); i++) {
                 JSONObject o = a.getJSONObject(i);
                 String rawSubtitle = o.optString("subtitle");
@@ -47,30 +61,33 @@ final class Library {
     List<Show> favorites() {
         synchronized (LOCK) {
             java.util.BitSet polluted = new java.util.BitSet();
-            List<Show> result = readFavorites(polluted);
-            if (!polluted.isEmpty()) storeFavorites(result);
+            String key = favoriteKey(endpoint());
+            List<Show> result = readFavorites(key, polluted);
+            if (!polluted.isEmpty()) storeFavorites(key, result);
             return result;
         }
     }
     boolean contains(long id) { for (Show s : favorites()) if (s.id == id) return true; return false; }
     boolean toggle(Show show) {
         synchronized (LOCK) {
-            List<Show> values = readFavorites(null);
+            String key = favoriteKey(endpoint());
+            List<Show> values = readFavorites(key, null);
             boolean removed = values.removeIf(s -> s.id == show.id);
             if (!removed) {
                 String subtitle = PlaybackHistory.cleanSubtitle(show.subtitle);
                 values.add(0, subtitle.equals(show.subtitle) ? show : new Show(show.id, show.title, show.image, subtitle, show.r18));
             }
-            storeFavorites(values);
+            storeFavorites(key, values);
             return !removed;
         }
     }
     void removeFavorites(java.util.Set<Long> ids) {
         synchronized (LOCK) {
             java.util.BitSet polluted = new java.util.BitSet();
-            List<Show> values = readFavorites(polluted);
+            String key = favoriteKey(endpoint());
+            List<Show> values = readFavorites(key, polluted);
             boolean removed = values.removeIf(show -> ids.contains(show.id));
-            if (removed || !polluted.isEmpty()) storeFavorites(values);
+            if (removed || !polluted.isEmpty()) storeFavorites(key, values);
         }
     }
     boolean syncFavorite(Show updated, boolean replaceCurrent) {
@@ -80,10 +97,14 @@ final class Library {
         return (syncFavoriteFields(updated, replaceCurrent ? REPLACE_ALL : 0, knownTitles) & FAVORITE_CHANGED) != 0;
     }
     int syncFavoriteFields(Show updated, int replaceMask, String... knownTitles) {
+        return syncFavoriteFields(endpoint(), updated, replaceMask, knownTitles);
+    }
+    int syncFavoriteFields(String endpoint, Show updated, int replaceMask, String... knownTitles) {
         if (updated.id <= 0) return 0;
         synchronized (LOCK) {
             java.util.BitSet polluted = new java.util.BitSet();
-            List<Show> values = readFavorites(polluted);
+            String key = favoriteKey(endpoint);
+            List<Show> values = readFavorites(key, polluted);
             String updatedSubtitle = PlaybackHistory.cleanSubtitle(updated.subtitle);
             int resultMask = replaceMask & REPLACE_ALL;
             boolean changed = false;
@@ -119,18 +140,18 @@ final class Library {
                     changed = true;
                 }
             }
-            if (changed || !polluted.isEmpty()) storeFavorites(values);
+            if (changed || !polluted.isEmpty()) storeFavorites(key, values);
             if (changed) resultMask |= FAVORITE_CHANGED;
             return resultMask;
         }
     }
-    private void storeFavorites(List<Show> values) {
+    private void storeFavorites(String key, List<Show> values) {
         JSONArray array = new JSONArray();
         for (Show s : values) {
             try { array.put(new JSONObject().put("id", s.id).put("title", s.title).put("image", s.image).put("subtitle", PlaybackHistory.cleanSubtitle(s.subtitle)).put("r18",s.r18)); }
             catch (JSONException impossible) { throw new AssertionError(impossible); }
         }
-        prefs.edit().putString("favorites", array.toString()).apply();
+        prefs.edit().putString(key, array.toString()).apply();
     }
     static List<Show> demo() {
         List<Show> values = new ArrayList<>();

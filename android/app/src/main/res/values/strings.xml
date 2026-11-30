@@ -1,0 +1,3 @@
+<resources>
+    <string name="source_count">%1$d 条线路 · 首字节响应延迟</string>
+</resources>

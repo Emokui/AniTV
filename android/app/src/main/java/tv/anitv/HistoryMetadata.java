@@ -59,7 +59,7 @@ final class HistoryMetadata implements AutoCloseable {
                         if(!cached){fresh[0]=true;networkDone[0]=true;if(entry.show.fromBangumi() || scope.equals(new AccountSession(context).cacheScope(endpointUrl)))repository.save(request,bytes);}
                         resolved[0]=true;
                         boolean historyChanged=history.enrich(metadata,revision);
-                        int syncResult=new Library(context).syncFavoriteFields(metadata.show,hydratedFavoriteFields[0],
+                        int syncResult=new Library(context).syncFavoriteFields(entry.endpoint, metadata.show,hydratedFavoriteFields[0],
                                 MetadataTitles.merge(new String[]{entry.show.title,cachedTitle[0]},metadata.titles));
                         hydratedFavoriteFields[0] |= syncResult & Library.REPLACE_ALL;
                         if(cached)cachedTitle[0]=metadata.show.title;
@@ -126,8 +126,7 @@ final class HistoryMetadata implements AutoCloseable {
         }
         if (!image.isEmpty()) try { image = PlaySource.networkUrl(image); } catch (IOException invalid) { image = ""; }
         Show updated = new Show(show.id, title, image, show.subtitle, source.show.r18 || ContentVisibility.marked(row));
-        String[] titles = MetadataTitles.read(row, title);
-        if (!PlaybackHistory.missingTitle(source.show)) titles = MetadataTitles.merge(titles, source.titles);
+        String[] titles = PlaybackHistory.names(show.id, title, MetadataTitles.read(row, title), source.titles);
         return new PlaybackHistory.Entry(updated, source.endpoint, titles, true);
     }
     @Override public void close(){closed=true;pending.clear();repository.close();main.removeCallbacksAndMessages(null);}

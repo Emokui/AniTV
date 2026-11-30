@@ -49,7 +49,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     private boolean surfaceReady, started, destroyed, failed, finished, desiredPlaying = true, dialogOpen;
     private AlertDialog dialog;
     private boolean[] sourceDialogAutoSwitched;
-    private boolean prepareAfterDialog;
+    private boolean prepareAfterDialog, retryWhenSourcesGrow;
     private boolean backKeyDown, backExitArmed;
     private long backExitAt;
     private boolean keepScreenOn;
@@ -57,6 +57,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     private boolean historyRecorded, episodesLoading, autoEpisodeRequest, autoNextPending;
     private java.util.function.Consumer<String> episodeAction;
     private static final long BACK_EXIT_WINDOW_MS = 5000;
+    private static final String END_HINT = "播放结束 · 确认重播 · 上键选集";
     private static final String INVALID_LINK_HINT = "确认返回重新输入";
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { desiredPlaying = false; engine.pause(); syncControls(); }
@@ -80,6 +81,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         if (episodeTitle == null) episodeTitle = "";
         number = state == null ? getIntent().getIntExtra("episode", 1) : state.getInt("episode", 1);
         if (state != null) {
+            finished = state.getBoolean("finished");
             restoredSourceIndex = state.getInt("source", -1);
             restoredSourceUrl = state.getString("sourceUrl", "");
             sourceIndex = Math.max(0, restoredSourceIndex);
@@ -103,7 +105,13 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
                 episodes.add(new Episode(1, showTitle)); sourceIndex = 0;
             } catch (java.io.IOException e) { error(e.getMessage() + " · " + INVALID_LINK_HINT); }
         } else {
-            loadEpisodes(); loadSources();
+            loadEpisodes();
+            loadSources();
+        }
+        if (finished) {
+            loading.setVisibility(View.GONE);
+            status.setText(END_HINT);
+            syncControls();
         }
     }
     private int dp(float value) { return Ui.dp(this, value); }
@@ -153,7 +161,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     private void loadEpisodes() {
         if(episodesLoading || destroyed)return;episodesLoading=true;
         if (episodeTask != null) episodeTask.cancel();
-        episodeTask = api.episodes(showId, showTitle, new PlaybackApi.Result<List<Episode>>() {
+        episodeTask = api.episodes(showId, playbackTitles, new PlaybackApi.Result<List<Episode>>() {
             @Override public void success(List<Episode> values) {
                 episodes = values;
                 finishEpisodeLoad(values.isEmpty() ? "暂无可选剧集" : null);
@@ -200,37 +208,56 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     private void loadSources() {
         if (sourceTask != null) sourceTask.cancel();
         final int token = ++sourceGeneration;
-        sources = new ArrayList<>(); failed = false; finished = false; prepareAfterDialog = false; timeoutSwitches = 0;
+        retryWhenSourcesGrow = false;
+        sources = new ArrayList<>(); failed = false; prepareAfterDialog = false; timeoutSwitches = 0;
         syncControls();
-        loading.setVisibility(View.VISIBLE); status.setText("正在读取播放线路…");
+        if (!finished) { loading.setVisibility(View.VISIBLE); status.setText("正在读取播放线路…"); }
         sourceTask = api.sources(showId, playbackTitles, selectedEpisode(), new PlaybackApi.Result<List<PlaySource>>() {
-            @Override public void progress(String message) { if (!destroyed && token == sourceGeneration) status.setText(message); }
-            @Override public void success(List<PlaySource> values) {
+            final SourceMerge collected = new SourceMerge();
+            @Override public void progress(String message) {
+                if (!destroyed && token == sourceGeneration && !finished && sources.isEmpty()) status.setText(message);
+            }
+            @Override public void partial(List<PlaySource> batch) { receive(batch, false); }
+            @Override public void success(List<PlaySource> values) { receive(values, true); }
+            private void receive(List<PlaySource> values, boolean complete) {
                 if (destroyed || token != sourceGeneration) return;
-                sources = values;
-                timeoutSwitches = 0;
-                if (sources.isEmpty()) { error("这一集暂无播放线路，可按上键换集或确认键重试"); return; }
-                int savedIndex = restoredSourceIndex;
-                String savedUrl = restoredSourceUrl;
-                restoredSourceIndex = -1;
-                restoredSourceUrl = "";
-                int matched = -1;
-                if (savedUrl != null && !savedUrl.isEmpty()) {
-                    for (int i = 0; i < sources.size(); i++) {
-                        if (savedUrl.equals(sources.get(i).url)) { matched = i; break; }
+                List<PlaySource> available = values;
+                if (!complete || !sources.isEmpty()) {
+                    collected.addAll(values);
+                    available = collected.snapshot();
+                }
+                if (!sources.isEmpty()) {
+                    int previous = sources.size();
+                    if (available.size() > previous) {
+                        sources = available;
+                        SourcePicker.append(dialog, available.subList(previous, available.size()));
+                        if (retryWhenSourcesGrow) switchTimedOutSource(previous);
+                    }
+                    return;
+                }
+                if (available.isEmpty()) {
+                    if (complete && !finished) error("这一集暂无播放线路，可按上键换集或确认键重试");
+                    return;
+                }
+                int match = -1;
+                if (!restoredSourceUrl.isEmpty()) {
+                    for (int i = 0; i < available.size(); i++) {
+                        if (restoredSourceUrl.equals(available.get(i).url)) { match = i; break; }
                     }
                 }
-                if (matched < 0 && savedIndex >= 0 && savedIndex < sources.size()) {
-                    matched = savedIndex;
+                if (match < 0 && restoredSourceIndex >= 0) {
+                    if (!complete) return;
+                    if (restoredSourceIndex < values.size()) match = restoredSourceIndex;
                 }
-                if (matched < 0) {
-                    int preferred = sourcePreference.match(sources);
-                    matched = preferred >= 0 ? preferred : 0;
-                }
-                sourceIndex = matched;
-                prepare();
+                if (match < 0) match = sourcePreference.match(available);
+                if (!complete && match < 0 && sourcePreference.saved()) return;
+                sources = available;
+                sourceIndex = Math.max(0, match);
+                restoredSourceIndex = -1;
+                restoredSourceUrl = "";
+                if (!finished) prepare();
             }
-            @Override public void error(String message) { if (!destroyed && token == sourceGeneration) PlayerActivity.this.error(message + "\n确认重试 · 上键选集 · 返回退出"); }
+            @Override public void error(String message) { if (!destroyed && !finished && token == sourceGeneration) PlayerActivity.this.error(message + "\n确认重试 · 上键选集 · 返回退出"); }
         });
     }
     private void prepare() {
@@ -301,6 +328,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     }
     private void toggle() {
         if (failed) {
+            retryWhenSourcesGrow = false;
             timeoutSwitches = 0;
             if (sources.isEmpty() && !directUrl.isEmpty()) { finish(); return; }
             desiredPlaying = true;
@@ -318,7 +346,8 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         desiredPlaying = true;
         resumePosition = position;
         if (!engine.prepared()) {
-            prepare();
+            if (sources.isEmpty() && directUrl.isEmpty()) loadSources();
+            else prepare();
             return;
         }
         status.setText("");
@@ -374,6 +403,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         final boolean[] changed = {false}, autoSwitched = {false};
         sourceDialogAutoSwitched = autoSwitched;
         dialog = SourcePicker.create(this, sources, sourceIndex, failed ? "" : engine.videoResolution(), failed, index -> {
+            retryWhenSourcesGrow = false;
             sourcePreference.remember(sources.get(index));
             timeoutSwitches = 0;
             desiredPlaying = true;
@@ -472,7 +502,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         } else { save(); finish(); }
     }
     private void changeEpisode(int next) {
-        save(); engine.stop();historyRecorded=false; number = next; episodeTitle = ""; sourceIndex = 0; restoredSourceIndex = -1; restoredSourceUrl = ""; pendingSeek = -1; lastSeek = 0; prepareAfterDialog = false;
+        save(); engine.stop();historyRecorded=false; finished=false; number = next; episodeTitle = ""; sourceIndex = 0; restoredSourceIndex = -1; restoredSourceUrl = ""; pendingSeek = -1; lastSeek = 0; prepareAfterDialog = false;
         resumePosition = history.position(progressKey, number); desiredPlaying = true; loadSources();
     }
     private boolean nextEpisode(int delta) {
@@ -537,6 +567,17 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     @Override public void buffering(boolean active) { loading.setVisibility(active ? View.VISIBLE : View.GONE); if (active) status.setText("正在缓冲…"); else if (!failed && !finished) status.setText(""); }
     @Override public void firstFrame(int width, int height) {
         rememberHistory();
+        if (engine != null && engine.prepared()) {
+            save();
+        } else {
+            String label = "";
+            if (number >= Episode.SPECIAL_NUMBER_START) {
+                Episode episode = selectedEpisode();
+                if (episode.named) label = episode.title;
+            }
+            history.save(progressKey, number, resumePosition, 0, label);
+            lastSave = SystemClock.elapsedRealtime();
+        }
         loading.setVisibility(View.GONE); status.setText(""); Log.i("AniTVPlayer", "first_frame " + width + "x" + height); update();
     }
     @Override public void ended() {
@@ -550,7 +591,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         boolean auto = new Library(this).prefs.getBoolean("auto-next", false);
         if (auto && nextEpisode(1)) return;
         engine.pause();
-        loading.setVisibility(View.GONE); status.setText("播放结束 · 确认重播 · 上键选集"); syncControls();
+        loading.setVisibility(View.GONE); status.setText(END_HINT); syncControls();
         if (auto && episodes.isEmpty() && directUrl.isEmpty()) awaitAutoNext(episodesLoading);
     }
     private void awaitAutoNext(boolean initialReadPending) {
@@ -568,11 +609,17 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         if (destroyed || !started) return;
         if (position > 0) resumePosition = position;
         if (timeoutSwitches + 1 >= sources.size()) {
+            retryWhenSourcesGrow = true;
             error("线路超时 · 确认重试");
             return;
         }
+        switchTimedOutSource((sourceIndex + 1) % sources.size());
+    }
+    private void switchTimedOutSource(int index) {
+        retryWhenSourcesGrow = false;
+        failed = false;
         timeoutSwitches++;
-        sourceIndex = (sourceIndex + 1) % sources.size();
+        sourceIndex = index;
         if (sourceDialogAutoSwitched != null) sourceDialogAutoSwitched[0] = true;
         if (dialog != null && dialog.isShowing()) SourcePicker.updateActive(dialog, sourceIndex, false);
         prepare();
@@ -591,6 +638,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
     @Override protected void onStop() {
         save(); if (failed || finished) desiredPlaying = false;
         started = false;
+        retryWhenSourcesGrow = false;
         prepareAfterDialog = false;
         cancelEpisodeAction();
         clearFeedback();
@@ -602,7 +650,7 @@ public final class PlayerActivity extends Activity implements SurfaceHolder.Call
         save(); super.onSaveInstanceState(state); state.putInt("episode", number); state.putString("episodeTitle", selectedEpisode().named ? selectedEpisode().title : ""); state.putInt("source", sourceIndex);
         String activeUrl = sourceIndex >= 0 && sourceIndex < sources.size() ? sources.get(sourceIndex).url : restoredSourceUrl;
         if (activeUrl != null && !activeUrl.isEmpty()) state.putString("sourceUrl", activeUrl);
-        state.putLong("position", resumePosition); state.putBoolean("playing", desiredPlaying);
+        state.putBoolean("finished", finished); state.putLong("position", resumePosition); state.putBoolean("playing", desiredPlaying);
     }
     @Override public void finish(){super.finish();overridePendingTransition(0,0);}
     @Override protected void onDestroy() {

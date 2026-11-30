@@ -16,6 +16,12 @@ final class SourcePicker {
     private interface ActiveUpdater { void update(int selected, boolean failed); }
     private static final java.util.Map<AlertDialog, ActiveUpdater> UPDATERS =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private interface AppendRows { void append(List<PlaySource> rows); }
+    static void append(AlertDialog dialog, List<PlaySource> rows) {
+        if (dialog == null || !dialog.isShowing()) return;
+        Object listener = dialog.getWindow().getDecorView().getTag();
+        if (listener instanceof AppendRows) ((AppendRows)listener).append(rows);
+    }
     private SourcePicker() {}
     static void updateActive(AlertDialog dialog, int selected, boolean failed) {
         ActiveUpdater updater = dialog == null ? null : UPDATERS.get(dialog);
@@ -27,43 +33,44 @@ final class SourcePicker {
     static AlertDialog create(Activity activity, List<PlaySource> sources, int selected, String currentResolution, Selection selection) {
         return create(activity, sources, selected, currentResolution, false, selection);
     }
-    static AlertDialog create(Activity activity, List<PlaySource> sources, int selected, String currentResolution, boolean initialFailed, Selection selection) {
+    static AlertDialog create(Activity activity, List<PlaySource> initial, int selected, String currentResolution, boolean initialFailed, Selection selection) {
+        List<PlaySource> sources = new java.util.ArrayList<>(initial);
         int safeCursor = sources.isEmpty() ? -1 : Math.max(0, Math.min(selected, sources.size() - 1));
         final int[] active = {initialFailed ? -1 : selected};
         final int[] cursor = {safeCursor};
         final boolean[] userMoved = {false};
-        String[] resolutions = new String[sources.size()];
+        final boolean[] initialRevealPending = {safeCursor > 0};
+        List<String> resolutions = new java.util.ArrayList<>();
         for (int i = 0; i < sources.size(); i++) {
-            resolutions[i] = i == active[0] && !currentResolution.isEmpty() ? currentResolution : sources.get(i).resolutionLabel();
+            resolutions.add(i == active[0] && !currentResolution.isEmpty() ? currentResolution : sources.get(i).resolutionLabel());
         }
         SourceLatency probes = new SourceLatency();
-        SourceLatency.Result[] results = new SourceLatency.Result[sources.size()];
-        java.util.Arrays.fill(results, SourceLatency.Result.pending());
+        List<SourceLatency.Result> results = new java.util.ArrayList<>(java.util.Collections.nCopies(sources.size(), SourceLatency.Result.pending()));
         ArrayAdapter<PlaySource> adapter = new ArrayAdapter<PlaySource>(activity, android.R.layout.simple_list_item_single_choice, sources) {
             @Override public boolean hasStableIds() { return true; }
             @Override public long getItemId(int position) { return position; }
             @Override public View getView(int position, View convertView, ViewGroup parent) {
                 SourceRow row = convertView instanceof SourceRow ? (SourceRow) convertView : new SourceRow(activity);
                 row.caption.setText(sources.get(position).displayCaption);
-                row.resolution.setText(resolutions[position]);
+                row.resolution.setText(resolutions.get(position));
                 row.setSelected(position == cursor[0]);
-                row.updateLatency(results[position], position == active[0]);
+                row.updateLatency(results.get(position), position == active[0]);
                 return row;
             }
         };
         String current = initialFailed ? "当前线路不可用 · 请选择线路"
                 : (active[0] >= 0 && active[0] < sources.size() ? "正在使用 · " + sources.get(active[0]).displayCaption : null);
         AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setCustomTitle(PlayerDrawer.header(activity,"播放线路",sources.size()+" 条线路 · 首字节响应延迟",current))
+                .setCustomTitle(PlayerDrawer.header(activity,"播放线路",activity.getString(R.string.source_count, sources.size()),current))
                 .setSingleChoiceItems(adapter, active[0], (d, index) -> { selection.selected(index); d.dismiss(); }).create();
         UPDATERS.put(dialog, (nextSelected, failed) -> {
             int previous = active[0];
             active[0] = failed ? -1 : nextSelected;
             if (previous >= 0 && previous < sources.size()) {
-                resolutions[previous] = sources.get(previous).resolutionLabel();
+                resolutions.set(previous, sources.get(previous).resolutionLabel());
             }
             if (active[0] >= 0 && active[0] < sources.size()) {
-                resolutions[active[0]] = sources.get(active[0]).resolutionLabel();
+                resolutions.set(active[0], sources.get(active[0]).resolutionLabel());
             }
             View decor = dialog.getWindow() == null ? null : dialog.getWindow().getDecorView();
             TextView summary = decor == null ? null : decor.findViewWithTag("drawer-current-summary");
@@ -84,8 +91,8 @@ final class SourcePicker {
                 if (active[0] >= 0 && active[0] < sources.size()) {
                     list.setItemChecked(active[0], true);
                     if (!userMoved[0]) {
-                        cursor[0] = active[0];
-                        list.setSelection(active[0]);
+                        initialRevealPending[0] = false;
+                        revealSelection(activity, list, cursor, active[0], sources.size());
                     }
                 } else {
                     list.clearChoices();
@@ -97,15 +104,34 @@ final class SourcePicker {
                     if (row instanceof android.widget.Checkable) ((android.widget.Checkable) row).setChecked(pos == active[0]);
                     if (row instanceof SourceRow && pos >= 0 && pos < sources.size()) {
                         SourceRow sourceRow = (SourceRow) row;
-                        sourceRow.resolution.setText(resolutions[pos]);
-                        sourceRow.updateLatency(results[pos], pos == active[0]);
+                        sourceRow.resolution.setText(resolutions.get(pos));
+                        sourceRow.updateLatency(results.get(pos), pos == active[0]);
                     }
                 }
             }
         });
         PlayerDrawer.configureWindow(activity,dialog);
+        boolean[] probesStarted = {false};
+        SourceLatency.Listener measured = (index, result) -> activity.runOnUiThread(() -> {
+            if (!dialog.isShowing()) return;
+            results.set(index, result);
+            ListView list = dialog.getListView();
+            View row = list.getChildAt(index - list.getFirstVisiblePosition());
+            if (row instanceof SourceRow) ((SourceRow) row).updateLatency(result, index == active[0]);
+        });
+        dialog.getWindow().getDecorView().setTag((AppendRows) rows -> {
+            int offset = sources.size();
+            for (PlaySource row : rows) {
+                resolutions.add(row.resolutionLabel());
+                results.add(SourceLatency.Result.pending());
+            }
+            adapter.addAll(rows);
+            View subtitle = dialog.getWindow().getDecorView().findViewWithTag("drawer-description");
+            if (subtitle instanceof TextView) ((TextView)subtitle).setText(activity.getString(R.string.source_count, sources.size()));
+            if (probesStarted[0]) probes.start(rows, (i, result) -> measured.measured(offset + i, result));
+        });
         dialog.setOnShowListener(ignored -> {
-            PlayerDrawer.style(activity,dialog,Math.max(0,cursor[0]));
+            PlayerDrawer.style(activity, dialog, 0);
             dialog.getWindow().getDecorView().addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override public void onViewAttachedToWindow(View view) { }
                 @Override public void onViewDetachedFromWindow(View view) { UPDATERS.remove(dialog); probes.close(); }
@@ -116,12 +142,25 @@ final class SourcePicker {
             } else {
                 list.clearChoices();
             }
-            if (cursor[0] >= 0 && cursor[0] < sources.size()) {
-                list.setSelection(cursor[0]);
+            if (cursor[0] == 0 && !sources.isEmpty()) {
+                list.setSelection(0);
             }
             list.requestFocus();
+            if (initialRevealPending[0]) {
+                list.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                    @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                        if (b <= t || list.getChildCount() == 0) return;
+                        list.removeOnLayoutChangeListener(this);
+                        if (initialRevealPending[0]) {
+                            initialRevealPending[0] = false;
+                            revealSelection(activity, list, cursor, cursor[0], sources.size());
+                        }
+                    }
+                });
+            }
             list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
                 @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                    if (initialRevealPending[0]) return;
                     if (position != cursor[0]) userMoved[0] = true;
                     cursor[0] = position;
                     for (int child = 0; child < list.getChildCount(); child++)
@@ -130,16 +169,34 @@ final class SourcePicker {
                 @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
             });
             list.setOnKeyListener((view, key, event) -> {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
-                        || key == KeyEvent.KEYCODE_PAGE_UP || key == KeyEvent.KEYCODE_PAGE_DOWN
-                        || key == KeyEvent.KEYCODE_MOVE_HOME || key == KeyEvent.KEYCODE_MOVE_END)) {
-                    userMoved[0] = true;
+                if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        initialRevealPending[0] = false;
+                        userMoved[0] = true;
+                        if (!sources.isEmpty()) {
+                            int position = cursor[0] >= 0 ? cursor[0] : Math.max(0, list.getSelectedItemPosition());
+                            int next = Math.max(0, Math.min(sources.size() - 1, position + (key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1)));
+                            revealSelection(activity, list, cursor, next, sources.size());
+                        }
+                    }
+                    return true;
                 }
-                // Let ListView handle arrows so only its viewport edge scrolls.
+                if (event.getAction() == KeyEvent.ACTION_DOWN && (key == KeyEvent.KEYCODE_PAGE_UP
+                        || key == KeyEvent.KEYCODE_PAGE_DOWN
+                        || key == KeyEvent.KEYCODE_MOVE_HOME || key == KeyEvent.KEYCODE_MOVE_END)) {
+                    initialRevealPending[0] = false;
+                    userMoved[0] = true;
+                    boolean handled = list.onKeyDown(key, event);
+                    int selectedPosition = list.getSelectedItemPosition();
+                    if (selectedPosition >= 0) {
+                        cursor[0] = selectedPosition;
+                        PlayerDrawer.highlight(list, selectedPosition);
+                    }
+                    return handled;
+                }
                 if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER) {
                     if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                        int position = list.getSelectedItemPosition();
-                        if (position < 0) position = cursor[0];
+                        int position = cursor[0] >= 0 ? cursor[0] : list.getSelectedItemPosition();
                         if (position >= 0 && position < sources.size()) {
                             list.performItemClick(list.getChildAt(position - list.getFirstVisiblePosition()), position, position);
                         }
@@ -148,15 +205,55 @@ final class SourcePicker {
                 }
                 return false;
             });
-            probes.start(sources, (index, result) -> activity.runOnUiThread(() -> {
-                if (dialog.isShowing()) {
-                    results[index] = result;
-                    View row = list.getChildAt(index - list.getFirstVisiblePosition());
-                    if (row instanceof SourceRow) ((SourceRow) row).updateLatency(result, index == active[0]);
-                }
-            }));
+            probesStarted[0] = true;
+            probes.start(sources, measured);
         });
         return dialog;
+    }
+    private static void revealSelection(Activity activity, ListView list, int[] cursor, int target, int count) {
+        if (list == null || target < 0 || target >= count) return;
+        cursor[0] = target;
+        int padTop = list.getPaddingTop();
+        int padBottom = list.getPaddingBottom();
+        int visibleTop = list.getClipToPadding() ? padTop : 0;
+        int visibleBottom = list.getClipToPadding() ? list.getHeight() - padBottom : list.getHeight();
+        int restBottom = list.getHeight() - padBottom;
+        if (visibleBottom <= visibleTop) {
+            list.setSelection(target);
+            PlayerDrawer.highlight(list, target);
+            return;
+        }
+        int first = list.getFirstVisiblePosition();
+        int childIndex = target - first;
+        View targetView = childIndex >= 0 && childIndex < list.getChildCount() ? list.getChildAt(childIndex) : null;
+        if (targetView != null) {
+            if (targetView.getTop() < visibleTop) {
+                list.setSelectionFromTop(target, 0);
+            } else if (targetView.getBottom() > visibleBottom) {
+                list.setSelectionFromTop(target, Math.max(0, restBottom - targetView.getHeight() - padTop));
+            } else {
+                list.setSelectionFromTop(target, targetView.getTop() - padTop);
+            }
+        } else if (target < first) {
+            list.setSelectionFromTop(target, 0);
+        } else {
+            int estimated = list.getChildCount() > 0 ? list.getChildAt(list.getChildCount() - 1).getHeight() : Ui.dp(activity, 68);
+            list.setSelectionFromTop(target, Math.max(0, restBottom - estimated - padTop));
+            list.post(() -> {
+                if (cursor[0] != target) return;
+                int pTop = list.getPaddingTop(), pBottom = list.getPaddingBottom();
+                int vTop = list.getClipToPadding() ? pTop : 0;
+                int vBottom = list.getClipToPadding() ? list.getHeight() - pBottom : list.getHeight();
+                if (vBottom <= vTop) return;
+                int idx = target - list.getFirstVisiblePosition();
+                View realized = idx >= 0 && idx < list.getChildCount() ? list.getChildAt(idx) : null;
+                if (realized != null && realized.getHeight() != estimated) {
+                    list.setSelectionFromTop(target, Math.max(0, list.getHeight() - pBottom - realized.getHeight() - pTop));
+                    PlayerDrawer.highlight(list, target);
+                }
+            });
+        }
+        PlayerDrawer.highlight(list, target);
     }
     private static final class SourceRow extends PlayerDrawer.Option {
         final TextView caption,latency,resolution;

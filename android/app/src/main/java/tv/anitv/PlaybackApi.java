@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.HttpUrl;
 
 final class PlaybackApi implements AutoCloseable {
-    interface Result<T> { void success(T value); void error(String message); default void progress(String message) {} }
+    interface Result<T> { void success(T value); void error(String message); default void progress(String message) {} default void partial(T value) {} }
     interface Parser<T> { T parse(byte[] bytes) throws IOException; }
     static final class Task {
         private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -48,14 +48,71 @@ final class PlaybackApi implements AutoCloseable {
         return base.newBuilder().addPathSegment("bangumi").addPathSegment("episodes").addPathSegment(Long.toString(id)).build();
     }
     Task episodes(long id, String title, Result<List<Episode>> result) {
+        return episodes(id, new String[]{title}, result);
+    }
+    Task episodes(long id, String[] titles, Result<List<Episode>> result) {
+        return episodes(id, titles, new java.util.HashSet<>(), result);
+    }
+    boolean episodesById(long id) {
+        return !current(base) || session.snapshot(base).available && id > 0 && id < Show.BANGUMI_OFFSET;
+    }
+    Task episodes(long id, String[] titles, java.util.Set<String> attempted, Result<List<Episode>> result) {
         AccountSession.Snapshot account = session.snapshot(base);
-        HttpUrl url=current(base) && account.available && id>0 && id<Show.BANGUMI_OFFSET ? canonicalEpisodesUrl(base,id) : episodesUrl(base,id,title);
+        boolean byId = !current(base) || account.available && id > 0 && id < Show.BANGUMI_OFFSET;
+        if (byId) {
+            HttpUrl url = canonicalEpisodesUrl(base, id);
+            if (!attempted.add(url.toString())) return null;
+            return fetchSingleEpisodes(url, account, new Task(), result);
+        }
+        java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+        String preferred = preferredTitles.get(id);
+        if (preferred != null) names.add(preferred);
+        java.util.Collections.addAll(names, MetadataTitles.queries(titles));
+        if (names.isEmpty()) names.add("");
+        names.removeAll(attempted);
+        if (names.isEmpty()) return null;
+        Task task = new Task();
+        attemptGuestEpisodes(id, names.iterator(), attempted, null, account, task, result);
+        return task;
+    }
+    static boolean titleMiss(String message) {
+        // AniCh also returns this specific HTTP 500 for an unmatched title.
+        return message != null && (message.startsWith("HTTP 404：")
+                || message.equals("HTTP 500：Assignment to constant variable."));
+    }
+    private void attemptGuestEpisodes(long id, java.util.Iterator<String> names, java.util.Set<String> attempted,
+            String firstError, AccountSession.Snapshot account, Task task, Result<List<Episode>> result) {
+        if (closed || task.cancelled.get()) return;
+        String candidate = names.next();
+        attempted.add(candidate);
+        fetchSingleEpisodes(episodesUrl(base, id, candidate), account, task, new Result<List<Episode>>() {
+            @Override public void success(List<Episode> values) {
+                if (!values.isEmpty()) {
+                    if (id > 0) preferredTitles.put(id, candidate);
+                    result.success(values);
+                } else if (names.hasNext()) {
+                    attemptGuestEpisodes(id, names, attempted, firstError, account, task, result);
+                } else if (firstError != null) {
+                    result.error(firstError);
+                } else {
+                    result.success(values);
+                }
+            }
+            @Override public void error(String message) {
+                if (titleMiss(message) && names.hasNext()) {
+                    attemptGuestEpisodes(id, names, attempted, message, account, task, result);
+                } else {
+                    result.error(message);
+                }
+            }
+        });
+    }
+    private Task fetchSingleEpisodes(HttpUrl url, AccountSession.Snapshot account, Task task, Result<List<Episode>> result) {
         long cacheEpoch=EpisodeCache.epoch();
         long diskRevision=episodePrefs.getLong("revision",0);
         String key=url+"|"+account.revision+"|"+account.available+"|"+cacheEpoch;
         List<Episode> cached=EpisodeCache.get(key);
-        if(cached!=null){Task task=new Task();main.post(()->{if(!closed && !task.cancelled.get())result.success(cached);});return task;}
-        Task task=new Task();
+        if(cached!=null){main.post(()->{if(!closed && !task.cancelled.get())result.success(cached);});return task;}
         okhttp3.Request request=new okhttp3.Request.Builder().url(url).tag(CatalogRepository.CacheScope.class,
                 new CatalogRepository.CacheScope(account.revision+":"+account.available+":"+diskRevision)).build();
         class EpisodesResult implements CatalogRepository.Listener {
@@ -91,7 +148,9 @@ final class PlaybackApi implements AutoCloseable {
     Task sources(long id, String[] titles, Episode episode, Result<List<PlaySource>> result) {
         java.util.LinkedHashSet<String> candidates = new java.util.LinkedHashSet<>();
         if (preferredTitles.containsKey(id)) candidates.add(preferredTitles.get(id));
-        java.util.Collections.addAll(candidates, current(base) ? MetadataTitles.queries(titles) : new String[]{titles[0]});
+        String[] queryTitles = titles == null ? new String[0] : titles;
+        java.util.Collections.addAll(candidates, current(base) ? MetadataTitles.queries(queryTitles)
+                : new String[]{queryTitles.length > 0 ? queryTitles[0] : ""});
         Task task = new Task();
         java.util.List<String> names=new java.util.ArrayList<>(candidates);
         AccountSession.Snapshot account = session.snapshot(base);
@@ -124,7 +183,11 @@ final class PlaybackApi implements AutoCloseable {
                 final int index=next++;active++;
                 result.progress("正在收集线路 "+completed+"/"+titles.size());
                 request(sourcesUrl(base,id,titles.get(index),episode),PlaybackCodec::sources,task,new Result<List<PlaySource>>(){
-                    public void success(List<PlaySource> values){batches.put(index,values);done();}
+                    public void success(List<PlaySource> values){
+                        batches.put(index,values);
+                        if (!values.isEmpty() && completed + 1 < titles.size()) result.partial(values);
+                        done();
+                    }
                     public void error(String message){
                         if (!AccountSession.requiresLogin(error) || AccountSession.requiresLogin(message)) error = message;
                         done();

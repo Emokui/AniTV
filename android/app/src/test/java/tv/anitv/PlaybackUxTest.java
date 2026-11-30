@@ -37,7 +37,7 @@ public class PlaybackUxTest {
         @Implementation protected void setAspectMode(int mode){aspect=mode;}
     }
     @Implements(value=PlaybackApi.class,isInAndroidSdk=false) public static class SyncPlaybackApi {
-        @Implementation protected PlaybackApi.Task episodes(long id,String title,PlaybackApi.Result<java.util.List<Episode>> result){
+        @Implementation protected PlaybackApi.Task episodes(long id,String[] titles,PlaybackApi.Result<java.util.List<Episode>> result){
             result.success(java.util.Arrays.asList(new Episode(1,"一"),new Episode(2,"二")));
             return new PlaybackApi.Task();
         }
@@ -537,6 +537,24 @@ public class PlaybackUxTest {
             assertEquals(opensBefore + 1, engine.openCalls);
             assertEquals("http://127.0.0.1:1/sync-ep2.mp4", engine.lastOpened.url);
             assertTrue(engine.playing);
+        }
+    }
+    @Test public void firstFramePersistsWatchedEpisodeImmediatelyBeforePeriodicTick() throws Exception {
+        PlaybackHistory history = new PlaybackHistory(org.robolectric.RuntimeEnvironment.getApplication());
+        history.clear();
+        String endpoint = new Library(org.robolectric.RuntimeEnvironment.getApplication()).endpoint();
+        String key = PlaybackHistory.progressKey(endpoint, 77L);
+        android.content.Intent intent = new android.content.Intent(org.robolectric.RuntimeEnvironment.getApplication(), PlayerActivity.class)
+                .putExtra("showId", 77L).putExtra("title", "首帧存档测试").putExtra("episode", 18);
+        try (ActivityController<PlayerActivity> controller = org.robolectric.Robolectric.buildActivity(PlayerActivity.class, intent).create().start().resume().visible()) {
+            PlayerActivity p = controller.get();
+            assertFalse(history.hasProgress(key));
+            p.firstFrame(1920, 1080);
+            assertTrue(history.hasProgress(key));
+            assertEquals(18, history.lastEpisode(key, 1));
+            java.util.List<Show> rows = history.shows(endpoint);
+            assertEquals(1, rows.size());
+            assertTrue(rows.get(0).subtitle.startsWith("第 18 集 · "));
         }
     }
 }

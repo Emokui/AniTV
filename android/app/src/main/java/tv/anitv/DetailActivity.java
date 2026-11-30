@@ -35,7 +35,8 @@ public final class DetailActivity extends Activity {
     private boolean detailFresh, relatedFresh;
     private String detailFailure;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private TextView overview, status;
+    private TextView title, subtitle, overview, status;
+    private ImageView poster;
     private PlaybackApi playback;
     private PlaybackApi.Task episodeTask;
     private java.util.List<Episode> episodes = new java.util.ArrayList<>();
@@ -56,10 +57,12 @@ public final class DetailActivity extends Activity {
         renderContent();
     }
     private void renderContent(){
-        contentGeneration++;contentReleased=false;leavingForRelated=false;favoritedInSession=savedFavoritedInSession;hydratedFavoriteFields=savedHydratedFavoriteFields;detailFresh=false;relatedFresh=false;detailFailure=null;selecting=false;episodesLoading=false;episodesLoaded=false;pendingRelated=-1;relatedPosition=savedRelatedPosition;
+        contentGeneration++;contentReleased=false;leavingForRelated=false;favoritedInSession=savedFavoritedInSession;hydratedFavoriteFields=savedHydratedFavoriteFields;detailFresh=false;relatedFresh=false;detailFailure=null;selecting=false;episodesLoading=false;episodesLoaded=false;episodeTitleMiss=false;pendingRelated=-1;relatedPosition=savedRelatedPosition;
         Ui.fullscreen(this);
         show = new Show(getIntent().getLongExtra("id", 0), value("title"), value("image"), PlaybackHistory.cleanSubtitle(value("subtitle")),getIntent().getBooleanExtra("r18",false));
-        playbackTitles = MetadataTitles.merge(new String[]{show.title}, getIntent().getStringArrayExtra("playbackTitles"));
+        String[] savedTitles = getIntent().getStringArrayExtra("playbackTitles");
+        playbackTitles = PlaybackHistory.names(show.id, show.title, new String[0],
+                savedTitles == null ? new String[0] : savedTitles);
         relatedCandidates=new java.util.ArrayList<>();
         boolean demo = getIntent().getBooleanExtra("demo", false);
         Library library = new Library(this);
@@ -73,14 +76,14 @@ public final class DetailActivity extends Activity {
         LinearLayout.LayoutParams pageParams=new LinearLayout.LayoutParams(-1,0,1);pageParams.topMargin=dp(20);root.addView(pageScroll,pageParams);
         LinearLayout page=new LinearLayout(this);page.setOrientation(LinearLayout.VERTICAL);pageScroll.addView(page,new ScrollView.LayoutParams(-1,-2));
         LinearLayout content = new LinearLayout(this);page.addView(content,new LinearLayout.LayoutParams(-1,-2));
-        ImageView poster = new ImageView(this); poster.setScaleType(ImageView.ScaleType.CENTER_CROP);Ui.round(poster,8);
+        poster = new ImageView(this); poster.setScaleType(ImageView.ScaleType.CENTER_CROP);Ui.round(poster,8);
         content.addView(poster, new LinearLayout.LayoutParams(dp(175), dp(248)));
         Glide.with(this).load(show.image.isEmpty() ? null : show.image).override(dp(175), dp(248))
                 .centerCrop().dontAnimate().placeholder(new PosterDrawable(show.id)).error(new PosterDrawable(show.id)).into(poster);
         LinearLayout right = new LinearLayout(this); right.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(0, -2, 1); rp.leftMargin = dp(28); content.addView(right, rp);
-        TextView title = Ui.text(this, show.title, 26, Ui.TEXT); Ui.bold(title); title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.END); right.addView(title);
-        TextView subtitle = Ui.text(this, show.subtitle, 12, Ui.MUTED);
+        title = Ui.text(this, show.title, 26, Ui.TEXT); Ui.bold(title); title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.END); right.addView(title);
+        subtitle = Ui.text(this, show.subtitle, 12, Ui.MUTED);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, -2); sp.topMargin = dp(12); right.addView(subtitle, sp);
         LinearLayout actions = new LinearLayout(this); actions.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, -2); ap.topMargin = dp(22); right.addView(actions, ap);
@@ -121,74 +124,83 @@ public final class DetailActivity extends Activity {
         if (!demo && show.id > 0) {
             playback = new PlaybackApi(this); loadEpisodes();
             repository = new CatalogRepository(((AniApp) getApplication()).http(), new File(getCacheDir(), "details"));
-            final HttpUrl endpointUrl = HttpUrl.get(library.endpoint());
-            HttpUrl url = show.fromBangumi() ? PublicCatalog.detail(show.metadataId()) : endpointUrl.newBuilder().addPathSegment("bangumi").addPathSegment("detail")
-                    .addPathSegment(Long.toString(show.id)).build();
-            AccountSession account = new AccountSession(this);
-            final String detailScope = show.fromBangumi() ? "" : account.cacheScope(endpointUrl);
-            final okhttp3.Request detailRequest = show.fromBangumi() ? new okhttp3.Request.Builder().url(url).build() : account.scopedRequest(url, endpointUrl);
-            if(!show.fromBangumi())loadRelated(library.endpoint());
-            final int contentToken=contentGeneration;
-            final long historyRevision=new PlaybackHistory(this).revision();
-            final Show initialShow=show;
-            final String[] initialTitles=playbackTitles;
-            job = repository.request(detailRequest, true, new CatalogRepository.Listener() {
-                @Override public void loaded(byte[] bytes, boolean cached) {
-                    repository.decode(() -> {
-                        try {
-                            JSONObject json = WirePayload.object(bytes);
-                            String apiError = WirePayload.error(json, "详情接口返回错误");
-                            for (int depth = 0; apiError == null && depth < 2; depth++) {
-                                JSONObject data = json.optJSONObject("data");
-                                if (data == null || (depth > 0 && json.has("id"))) break;
-                                apiError = WirePayload.error(data, "详情接口返回错误");
-                                json = data;
-                            }
-                            if (apiError != null) {
-                                final String failure = apiError;
-                                if (!cached) main.post(() -> failed(failure));
-                                return;
-                            }
-                            PlaybackHistory.Entry metadata=HistoryMetadata.decode(json,new PlaybackHistory.Entry(initialShow,library.endpoint(),initialTitles));
-                            String[] names = metadata.titles;
-                            String summary = WirePayload.text(json.opt(initialShow.fromBangumi() ? "summary" : "overview"), "暂无简介");
-                            main.post(() -> {
-                                if (destroyed || contentToken!=contentGeneration || cached && detailFresh) return;
-                                if(!cached){detailFresh=true;if(initialShow.fromBangumi() || detailScope.equals(new AccountSession(DetailActivity.this).cacheScope(endpointUrl)))repository.save(detailRequest,bytes);}
-                                String previousTitle=show.title;
-                                boolean unknown=PlaybackHistory.missingTitle(show);
-                                String nextSubtitle=initialShow.subtitle.isEmpty()
-                                        ? (metadata.show.subtitle.isEmpty()?show.subtitle:metadata.show.subtitle)
-                                        : initialShow.subtitle;
-                                show=new Show(show.id,metadata.show.title,metadata.show.image.isEmpty()?show.image:metadata.show.image,nextSubtitle,show.r18 || metadata.show.r18);
-                                title.setText(show.title);
-                                subtitle.setText(show.subtitle);
-                                Glide.with(DetailActivity.this).load(show.image.isEmpty()?null:show.image).override(dp(175),dp(248))
-                                        .centerCrop().dontAnimate().placeholder(new PosterDrawable(show.id)).error(new PosterDrawable(show.id)).into(poster);
-                                playbackTitles = names;
-                                displayRelated();
-                                new PlaybackHistory(DetailActivity.this).enrich(metadata,historyRevision);
-                                hydratedFavoriteFields |= new Library(DetailActivity.this).syncFavoriteFields(
-                                        show, favoritedInSession ? Library.REPLACE_ALL : hydratedFavoriteFields,
-                                        MetadataTitles.merge(new String[]{initialShow.title, previousTitle}, names)) & Library.REPLACE_ALL;
-                                if(unknown && !PlaybackHistory.missingTitle(show))loadEpisodes(true);
-                                overview.setText(summary.isEmpty() ? "暂无简介" : summary);restoreDetailScroll();
-                                status.setText((show.fromBangumi() ? "Bangumi 简介 · " : "") + (cached ? detailFailure==null?"显示缓存，正在更新…":"显示缓存 · 更新失败" : "简介已更新"));
-                            });
-                        } catch (Exception error) {
-                            if (!cached) main.post(() -> {if(contentToken==contentGeneration)failed("详情格式与当前接口不匹配");});
+            if (!show.fromBangumi()) loadRelated(library.endpoint());
+            loadDetail(library, true);
+        }
+    }
+    private void loadDetail(Library library, boolean allowCache) {
+        final HttpUrl endpointUrl = HttpUrl.get(library.endpoint());
+        HttpUrl url = show.fromBangumi() ? PublicCatalog.detail(show.metadataId()) : endpointUrl.newBuilder().addPathSegment("bangumi").addPathSegment("detail")
+                .addPathSegment(Long.toString(show.id)).build();
+        AccountSession account = new AccountSession(this);
+        final String detailScope = show.fromBangumi() ? "" : account.cacheScope(endpointUrl);
+        final okhttp3.Request detailRequest = show.fromBangumi() ? new okhttp3.Request.Builder().url(url).build() : account.scopedRequest(url, endpointUrl);
+        final int contentToken=contentGeneration;
+        final long historyRevision=new PlaybackHistory(this).revision();
+        final Show initialShow=show;
+        final String[] initialTitles=playbackTitles;
+        job = repository.request(detailRequest, allowCache, new CatalogRepository.Listener() {
+            @Override public void loaded(byte[] bytes, boolean cached) {
+                repository.decode(() -> {
+                    try {
+                        JSONObject json = WirePayload.object(bytes);
+                        String apiError = WirePayload.error(json, "详情接口返回错误");
+                        for (int depth = 0; apiError == null && depth < 2; depth++) {
+                            JSONObject data = json.optJSONObject("data");
+                            if (data == null || (depth > 0 && json.has("id"))) break;
+                            apiError = WirePayload.error(data, "详情接口返回错误");
+                            json = data;
                         }
-                    });
+                        if (apiError != null) {
+                            final String failure = apiError;
+                            if (!cached) main.post(() -> failed(failure));
+                            return;
+                        }
+                        PlaybackHistory.Entry metadata=HistoryMetadata.decode(json,new PlaybackHistory.Entry(initialShow,library.endpoint(),initialTitles));
+                        String summary = WirePayload.text(json.opt(initialShow.fromBangumi() ? "summary" : "overview"), "暂无简介");
+                        main.post(() -> {
+                            if (destroyed || contentToken!=contentGeneration || cached && detailFresh) return;
+                            if(!cached){detailFailure=null;detailFresh=true;if(initialShow.fromBangumi() || detailScope.equals(new AccountSession(DetailActivity.this).cacheScope(endpointUrl)))repository.save(detailRequest,bytes);}
+                            String previousTitle=show.title;
+                            String nextSubtitle=initialShow.subtitle.isEmpty()
+                                    ? (metadata.show.subtitle.isEmpty()?show.subtitle:metadata.show.subtitle)
+                                    : initialShow.subtitle;
+                            show=new Show(show.id,metadata.show.title,metadata.show.image.isEmpty()?show.image:metadata.show.image,nextSubtitle,show.r18 || metadata.show.r18);
+                            title.setText(show.title);
+                            subtitle.setText(show.subtitle);
+                            Glide.with(DetailActivity.this).load(show.image.isEmpty()?null:show.image).override(dp(175),dp(248))
+                                    .centerCrop().dontAnimate().placeholder(new PosterDrawable(show.id)).error(new PosterDrawable(show.id)).into(poster);
+                            String[] names = PlaybackHistory.names(show.id, show.title, metadata.titles, playbackTitles);
+                            playbackTitles = names;
+                            displayRelated();
+                            new PlaybackHistory(DetailActivity.this).enrich(metadata,historyRevision);
+                            hydratedFavoriteFields |= library.syncFavoriteFields(
+                                    endpointUrl.toString(), show, favoritedInSession ? Library.REPLACE_ALL : hydratedFavoriteFields,
+                                    MetadataTitles.merge(new String[]{initialShow.title, previousTitle}, names)) & Library.REPLACE_ALL;
+                            if (!episodesLoading && episodeTitleMiss) loadEpisodes(true);
+                            overview.setText(summary.isEmpty() ? "暂无简介" : summary);restoreDetailScroll();
+                            status.setText((show.fromBangumi() ? "Bangumi 简介 · " : "") + (cached ? detailFailure==null?"显示缓存，正在更新…":"显示缓存 · 更新失败" : "简介已更新"));
+                        });
+                    } catch (Exception error) {
+                        if (!cached) main.post(() -> {if(contentToken==contentGeneration)failed("详情格式与当前接口不匹配");});
+                    }
+                });
+            }
+            @Override public void failed(String error) {
+                if (destroyed || contentToken!=contentGeneration) return;
+                detailFailure=AccountSession.userFacingError(error);status.setText(detailFailure);
+                if (overview.getText().toString().equals("正在读取番剧简介…")) {
+                    overview.setText(AccountSession.requiresLogin(error) ? "暂时无法读取简介。" : "暂时无法读取简介。可返回列表重试，或在设置中检查接口。");
                 }
-                @Override public void failed(String error) {
-                    if (destroyed || contentToken!=contentGeneration) return;
-                    detailFailure=AccountSession.userFacingError(error);status.setText(detailFailure);
-                    if (overview.getText().toString().equals("正在读取番剧简介…")) {
-                        overview.setText(AccountSession.requiresLogin(error) ? "暂时无法读取简介。" : "暂时无法读取简介。可返回列表重试，或在设置中检查接口。");
+                if (!episodesLoading && playback != null && !playback.episodesById(show.id) && playbackTitles.length == 0) {
+                    selecting = false;
+                    episodeStatus.setText("无法获取番剧标题 · 重新读取");
+                    if (emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
+                        EpisodePicker.setEmptyStatus(emptyEpisodeDialog, "无法获取番剧标题 · 重新读取");
                     }
                 }
-            });
-        }
+            }
+        });
     }
     private void loadRelated(String endpoint) {
         final int contentToken=contentGeneration;
@@ -254,23 +266,38 @@ public final class DetailActivity extends Activity {
         }
         return super.dispatchKeyEvent(event);
     }
-    private boolean episodesLoading,episodesLoaded;
+    private boolean episodesLoading,episodesLoaded,episodeTitleMiss;
+    private final java.util.Set<String> attemptedTitles = new java.util.HashSet<>();
     private AlertDialog emptyEpisodeDialog;
     private int episodeGeneration;
-    private void loadEpisodes(){loadEpisodes(false);}
-    private void loadEpisodes(boolean replace) {
-        if (playback == null || episodesLoading && !replace) return;
-        if (episodes.isEmpty()) episodesLoaded = false;
-        episodesLoading=true;final int token=++episodeGeneration;
-        if (episodeTask != null) episodeTask.cancel();
-        episodeStatus.setText("正在读取剧集…");
-        if (emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
-            EpisodePicker.setEmptyStatus(emptyEpisodeDialog, "正在读取剧集…");
+    private boolean loadEpisodes(){return loadEpisodes(false);}
+    private boolean loadEpisodes(boolean onlyNewTitles) {
+        if (playback == null || episodesLoading) return false;
+        if (!playback.episodesById(show.id) && playbackTitles.length == 0) {
+            episodesLoading = false;
+            episodesLoaded = true;
+            episodeTitleMiss = true;
+            episodes = new java.util.ArrayList<>();
+            if (detailFailure != null) selecting = false;
+            String message = detailFailure != null ? "无法获取番剧标题 · 重新读取" : "正在读取剧集…";
+            episodeStatus.setText(message);
+            if (emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
+                EpisodePicker.setEmptyStatus(emptyEpisodeDialog, detailFailure != null ? message : "正在读取番剧信息…");
+            }
+            return false;
         }
-        episodeTask = playback.episodes(show.id, show.title, new PlaybackApi.Result<java.util.List<Episode>>() {
+        if (!onlyNewTitles) attemptedTitles.clear();
+        final int token = episodeGeneration + 1;
+        PlaybackApi.Task next = playback.episodes(show.id, playbackTitles, attemptedTitles, new PlaybackApi.Result<java.util.List<Episode>>() {
             @Override public void success(java.util.List<Episode> values) {
-                if (destroyed || token!=episodeGeneration) return; episodesLoading=false;episodesLoaded=true;episodes = values;android.util.Log.i("AniTVNet","kind=episodes stage=ui_ready count="+values.size());
-                episodeStatus.setText(values.isEmpty()?"暂无剧集":"共 "+values.size()+" 集");
+                if (destroyed || token != episodeGeneration) return;
+                episodesLoading = false;
+                episodesLoaded = true;
+                episodeTitleMiss = values.isEmpty();
+                episodes = values;
+                android.util.Log.i("AniTVNet","kind=episodes stage=ui_ready count="+values.size());
+                if (episodeTitleMiss && loadEpisodes(true)) return;
+                updateEpisodeStatus();
                 if (resumed && !isFinishing() && emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
                     if (values.isEmpty()) {
                         EpisodePicker.setEmptyStatus(emptyEpisodeDialog, "暂无可播放剧集");
@@ -285,6 +312,8 @@ public final class DetailActivity extends Activity {
             @Override public void error(String message) {
                 if (destroyed || token != episodeGeneration) return;
                 episodesLoading = false;
+                episodeTitleMiss = PlaybackApi.titleMiss(message);
+                if (episodeTitleMiss && loadEpisodes(true)) return;
                 selecting = false;
                 episodeStatus.setText(message + " · 点击选集播放重试");
                 if (emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
@@ -292,30 +321,97 @@ public final class DetailActivity extends Activity {
                 }
             }
         });
+        if (next == null) return false;
+        episodeTask = next;
+        episodeGeneration = token;
+        episodesLoading = true;
+        episodesLoaded = false;
+        episodeTitleMiss = false;
+        episodeStatus.setText("正在读取剧集…");
+        if (emptyEpisodeDialog != null && emptyEpisodeDialog.isShowing()) {
+            EpisodePicker.setEmptyStatus(emptyEpisodeDialog, "正在读取剧集…");
+        }
+        return true;
+    }
+    private int lastWatchedIndex(java.util.List<Episode> choices) {
+        if (choices.isEmpty() || show == null || show.id <= 0) return -1;
+        PlaybackHistory history = new PlaybackHistory(this);
+        String progressKey = PlaybackHistory.progressKey(new Library(this).endpoint(), show.id);
+        if (!history.hasProgress(progressKey)) return -1;
+        int last = history.lastEpisode(progressKey, -1);
+        for (int i = 0; i < choices.size(); i++) if (choices.get(i).number == last) return i;
+        return -1;
+    }
+    static String formatEpisodeStatus(java.util.List<Episode> episodes, int checked) {
+        if (episodes.isEmpty()) return "暂无剧集";
+        if (checked < 0 || checked >= episodes.size()) return "共 " + episodes.size() + " 集";
+        int regularCount = 0, minRegular = Integer.MAX_VALUE, maxRegular = 0, regularPos = 0;
+        for (int i = 0; i < episodes.size(); i++) {
+            Episode ep = episodes.get(i);
+            if (ep.number < Episode.SPECIAL_NUMBER_START) {
+                regularCount++;
+                if (ep.number < minRegular) minRegular = ep.number;
+                if (ep.number > maxRegular) maxRegular = ep.number;
+                if (i <= checked) regularPos++;
+            }
+        }
+        int specialCount = episodes.size() - regularCount;
+        Episode watched = episodes.get(checked);
+        if (watched.number >= Episode.SPECIAL_NUMBER_START || regularCount == 0) {
+            return "上次看到 " + watched.label() + " · 共 " + episodes.size() + " 集";
+        }
+        if (minRegular == 1 && watched.number <= regularCount && maxRegular == regularCount) {
+            return "上次看到 " + watched.number + "/" + regularCount + (specialCount > 0 ? " · 含 " + specialCount + " 篇特典" : "");
+        }
+        if (minRegular == 1 && watched.number <= maxRegular) {
+            return "上次看到 " + watched.number + "/" + maxRegular + (specialCount > 0 ? " · 含 " + specialCount + " 篇特典" : "");
+        }
+        return "上次看到 第 " + watched.number + " 集（" + regularPos + "/" + regularCount + "）";
+    }
+    private void updateEpisodeStatus() {
+        if (episodeStatus == null || !episodesLoaded) return;
+        if (episodeTitleMiss && episodes.isEmpty() && playback != null && !playback.episodesById(show.id) && playbackTitles.length == 0) {
+            episodeStatus.setText(detailFailure != null ? "无法获取番剧标题 · 重新读取" : "正在读取剧集…");
+            return;
+        }
+        episodeStatus.setText(formatEpisodeStatus(episodes, lastWatchedIndex(episodes)));
     }
     private void chooseEpisode() {
         if (!resumed || isFinishing() || destroyed) return;
         savedRelatedFocus=false;restoreDetailPosition=false;pendingRelated=-1;
-        if(!episodesLoaded){selecting=true;loadEpisodes();return;}
+        if(!episodesLoaded){
+            selecting=true;
+            if(!episodesLoading && !loadEpisodes() && (detailFailure!=null || detailFresh)) selecting=false;
+            return;
+        }
         if(episodes.isEmpty()){
-            episodeDialog=EpisodePicker.empty(this,show.title,()->{selecting=true;loadEpisodes();});
+            episodeDialog=EpisodePicker.empty(this, show.title, this::retryEpisodeSelection);
             emptyEpisodeDialog = episodeDialog;
             episodeDialog.show();
+            if (playback != null && !playback.episodesById(show.id) && playbackTitles.length == 0) {
+                EpisodePicker.setEmptyStatus(episodeDialog, detailFailure != null ? "无法获取番剧标题 · 重新读取" : "正在读取番剧信息…");
+            }
             return;
         }
         final java.util.List<Episode> choices=new java.util.ArrayList<>(episodes);
-        PlaybackHistory history=new PlaybackHistory(this);
-        int checked=-1;
-        String progressKey = PlaybackHistory.progressKey(new Library(this).endpoint(), show.id);
-        if(history.hasProgress(progressKey)){
-            int last=history.lastEpisode(progressKey,-1);
-            for(int i=0;i<choices.size();i++)if(choices.get(i).number==last)checked=i;
-        }
-        episodeDialog = EpisodePicker.create(this, show.title, Long.toString(show.id), choices, checked,false,checked>=0?"上次看到":"", index -> { startActivity(new Intent(this, PlayerActivity.class).putExtra("showId", show.id).putExtra("r18",show.r18)
+        int checked = lastWatchedIndex(choices);
+        episodeDialog = EpisodePicker.create(this, show.title, Long.toString(show.id), choices, checked, checked >= 0, checked >= 0 ? "上次看到" : "", index -> { startActivity(new Intent(this, PlayerActivity.class).putExtra("showId", show.id).putExtra("r18",show.r18)
                     .putExtra("playbackTitles", playbackTitles).putExtra("image",show.image).putExtra("subtitle",show.subtitle).putExtra("title", show.title).putExtra("episode", choices.get(index).number)
                     .putExtra("episodeTitle", choices.get(index).named ? choices.get(index).title : ""));
         });
         episodeDialog.show();
+    }
+    private void retryEpisodeSelection() {
+        selecting = true;
+        if (detailFailure != null && playback != null && !playback.episodesById(show.id)
+                && playbackTitles.length == 0) {
+            detailFailure = null;
+            status.setText("");
+            episodeStatus.setText("正在读取番剧信息…");
+            loadDetail(new Library(this), false);
+            return;
+        }
+        loadEpisodes();
     }
     private void restoreDetailScroll(){
         if(!restoreDetailPosition || pageScroll==null)return;
@@ -336,14 +432,14 @@ public final class DetailActivity extends Activity {
     private void clearImages(View view){if(view instanceof ImageView)Glide.with(this).clear((ImageView)view);if(view instanceof ViewGroup)for(int i=0;i<((ViewGroup)view).getChildCount();i++)clearImages(((ViewGroup)view).getChildAt(i));}
     @Override protected void onStop(){
         if(leavingForRelated){captureDetailPosition();releaseContent();contentReleased=true;setContentView(new android.widget.FrameLayout(this));
-            relatedGrid=null;relatedAdapter=null;relatedBlock=null;pageScroll=null;play=null;episodeStatus=null;favorite=null;overview=null;status=null;}
+            relatedGrid=null;relatedAdapter=null;relatedBlock=null;pageScroll=null;poster=null;title=null;subtitle=null;play=null;episodeStatus=null;favorite=null;overview=null;status=null;}
         super.onStop();
     }
     @Override protected void onRestart(){super.onRestart();if(contentReleased){restoreDetailPosition=true;renderContent();restoreDetailScroll();}}
     @Override protected void onSaveInstanceState(Bundle state){captureDetailPosition();super.onSaveInstanceState(state);state.putInt("detail-scroll",savedDetailScroll);state.putInt("detail-related",savedRelatedPosition);state.putBoolean("detail-related-focus",savedRelatedFocus);state.putBoolean("detail-favorited-session",savedFavoritedInSession);state.putInt("detail-hydrated-favorite-fields",savedHydratedFavoriteFields);}
     private String value(String key) { String value = getIntent().getStringExtra(key); return value == null ? "" : value; }
     private int dp(float value) { return Ui.dp(this, value); }
-    @Override protected void onResume() { super.onResume(); resumed = true; Ui.fullscreen(this); }
+    @Override protected void onResume() { super.onResume(); resumed = true; Ui.fullscreen(this); updateEpisodeStatus(); }
     @Override protected void onPause() {
         resumed = false;
         selecting = false;

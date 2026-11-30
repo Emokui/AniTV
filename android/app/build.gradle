@@ -7,8 +7,8 @@ android {
         applicationId 'tvx.anich.preview'
         minSdk 26
         targetSdk 35
-        versionCode 30137
-        versionName '1.1.1'
+        versionCode 30139
+        versionName '1.1.3'
         buildConfigField "String", "UI_BADGE", "\"v${versionName}\""
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }

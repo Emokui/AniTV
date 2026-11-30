@@ -59,7 +59,10 @@ final class PlaybackHistory {
         try{return new org.json.JSONArray(catalog.getString("entries","[]"));}
         catch(org.json.JSONException e){return new org.json.JSONArray();}
     }
-    static boolean missingTitle(Show show){return show.title.trim().isEmpty() || show.title.equals("历史番剧 #"+show.id);}
+    static boolean missingTitle(Show show) { return missingTitle(show.id, show.title.trim()); }
+    private static boolean missingTitle(long id, String title) {
+        return title == null || title.isEmpty() || title.equals("历史番剧 #" + id);
+    }
     static boolean isProgressSubtitle(String subtitle) {
         if (subtitle == null || subtitle.isEmpty()) return false;
         String trimmed = subtitle.trim();
@@ -81,10 +84,15 @@ final class PlaybackHistory {
     }
     static boolean incomplete(Entry entry){return missingTitle(entry.show) || (entry.show.image.trim().isEmpty() && !entry.hydrated);}
     long revision(){return catalog.getLong("generation",0);}
-    private static String[] names(long id,String title,String[] incoming,String[] previous){
-        java.util.LinkedHashSet<String> values=new java.util.LinkedHashSet<>();
-        for(String[] group:new String[][]{new String[]{title},incoming,previous})for(String name:group)
-            if(name!=null && !name.trim().isEmpty() && !name.equals("历史番剧 #"+id) && values.size()<64)values.add(name);
+    static String[] names(long id, String title, String[] incoming, String[] previous) {
+        java.util.LinkedHashSet<String> values = new java.util.LinkedHashSet<>();
+        for (String[] group : new String[][]{new String[]{title}, incoming, previous}) {
+            for (String name : group) {
+                if (name == null) continue;
+                String trimmed = name.trim();
+                if (!missingTitle(id, trimmed) && values.size() < 64) values.add(trimmed);
+            }
+        }
         return values.toArray(new String[0]);
     }
     void remember(Show show,String endpoint,String[] titles) { synchronized(LOCK){

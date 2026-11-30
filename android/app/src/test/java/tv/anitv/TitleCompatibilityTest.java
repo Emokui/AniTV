@@ -60,6 +60,41 @@ public class TitleCompatibilityTest {
         assertTrue(queries.contains("药屋少女的呢喃第三季"));assertTrue(queries.contains("学生会也有洞"));
         assertFalse(queries.contains("药屋少女的呢喃"));
     }
+    @Test public void guestEpisodesFallBackAcrossAliasesAndRememberPreferredTitle() throws Exception {
+        AniApp app = (AniApp) RuntimeEnvironment.getApplication();
+        EpisodeCache.clear();
+        CatalogRepository.clearEpisodeDisk(app.getCacheDir());
+        new AccountSession(app).clear();
+        new Library(app).prefs.edit().putString("endpoint", Library.DEFAULT_ENDPOINT).commit();
+        List<String> queried = new CopyOnWriteArrayList<>();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request request = chain.request();
+            String title = request.url().queryParameter("title");
+            queried.add(title);
+            boolean original = "薬屋のひとりごと 第3期".equals(title);
+            String body = original ? "[\"第49集\",\"第50集\"]" : "{\"message\":\"Assignment to constant variable.\"}";
+            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(original ? 200 : 500).message("test")
+                    .header("Content-Type", "application/json").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
+        Field http = AniApp.class.getDeclaredField("http");
+        http.setAccessible(true);
+        http.set(app, client);
+        try (PlaybackApi api = new PlaybackApi(app)) {
+            List<List<Episode>> results = new ArrayList<>();
+            List<String> errors = new ArrayList<>();
+            api.episodes(39528L, new String[]{"药屋少女的呢喃 第三季", "薬屋のひとりごと 第3期"}, new PlaybackApi.Result<List<Episode>>() {
+                public void success(List<Episode> value) { results.add(value); }
+                public void error(String message) { errors.add(message); }
+            });
+            await(results, 1);
+            assertTrue(errors.isEmpty());
+            assertEquals(2, results.get(0).size());
+            assertEquals(49, results.get(0).get(0).number);
+            Field preferred = PlaybackApi.class.getDeclaredField("preferredTitles");
+            preferred.setAccessible(true);
+            assertEquals("薬屋のひとりごと 第3期", ((java.util.Map<?, ?>) preferred.get(api)).get(39528L));
+        }
+    }
     private void await(List<?> results,int count) throws Exception {
         long end=System.nanoTime()+5_000_000_000L;
         while(results.size()<count && System.nanoTime()<end){Shadows.shadowOf(Looper.getMainLooper()).idle();Thread.sleep(10);}
